@@ -137,6 +137,25 @@
     badgeEl.style.display = profiles.length === 0 ? "none" : "";
   }
 
+  function updateBridgeStatus() {
+    updateBadge();
+    profiles.forEach((p) => {
+      const card = listEl.querySelector(`.profile-card[data-id="${p.id}"]`);
+      if (!card) return;
+      const running = !!statusMap.get(p.id);
+      card.classList.toggle("running", running);
+      const dot = card.querySelector(".profile-head .dot");
+      if (dot) {
+        dot.className = "dot" + (running ? " on" : "");
+      }
+      const toggleBtn = card.querySelector(".profile-head .btn-group button:first-child");
+      if (toggleBtn) {
+        toggleBtn.textContent = running ? "Stop" : "Start";
+        toggleBtn.className = !running ? "primary" : "";
+      }
+    });
+  }
+
   function renderBridge() {
     updateBadge();
     if (profiles.length === 0) {
@@ -155,6 +174,7 @@
 
     const card = document.createElement("div");
     card.className = "card profile-card" + (running ? " running" : "");
+    card.dataset.id = p.id;
 
     const head = document.createElement("div");
     head.className = "profile-head";
@@ -365,10 +385,32 @@
   async function refreshBridge() {
     try {
       const cfg = await invoke("load_bridge_profiles");
-      profiles = cfg.profiles || [];
+      const newProfiles = cfg.profiles || [];
       const status = await invoke("bridge_status");
       statusMap = new Map(status.map((s) => [s.id, s.running]));
-      renderBridge();
+
+      const isEditing =
+        openEdits.size > 0 ||
+        (document.activeElement && listEl.contains(document.activeElement));
+
+      const idsChanged =
+        newProfiles.length !== profiles.length ||
+        newProfiles.some((p, i) => profiles[i]?.id !== p.id);
+
+      profiles = newProfiles;
+
+      // When user is editing or an input in the list has focus,
+      // update status in-place so we never steal focus or wipe active form elements.
+      if (isEditing) {
+        updateBridgeStatus();
+        return;
+      }
+
+      if (idsChanged || listEl.children.length === 0) {
+        renderBridge();
+      } else {
+        updateBridgeStatus();
+      }
     } catch (err) {
       console.error("refreshBridge failed:", err);
     }
