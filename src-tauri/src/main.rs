@@ -2693,6 +2693,116 @@ fn stop_bridge_profile(
     Ok(())
 }
 
+/// Kill orphaned bridge processes from a previous launcher run.
+///
+/// Scans the process table for node processes whose command line
+/// references the bridge payload entry (`.../bridge/index.js`) and
+/// kills them. This handles the case where the launcher crashed or
+/// was force-quit without cleaning up its children, leaving stale
+/// bridges that would conflict with the new instances.
+fn kill_orphaned_bridges(bridge_entry: &Path) {
+    let entry_str = bridge_entry.to_string_lossy();
+    // Normalize for substring match: on Windows paths use backslashes,
+    // but /proc and wmic may report either. Match on the tail component.
+    let entry_tail = bridge_entry.file_name().map(|f| f.to_string_lossy().to_string());
+    let _parent_name = bridge_entry.parent().and_then(|p| p.file_name()).map(|f| f.to_string_lossy().to_string());
+
+    #[cfg(unix)]
+    {
+        // Use `ps -eo pid,args` to list all processes with their full args.
+        let output = std::process::Command::new("ps")
+            .args(["-eo", "pid=,args="])
+            .output();
+        let output = match output {
+            Ok(o) if o.status.success() => o,
+            _ => return,
+        };
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() { continue; }
+            // Split pid from args (first whitespace delimits).
+            let mut parts = line.splitn(2, char::is_whitespace);
+            let pid_str = parts.next().unwrap_or("").trim();
+            let args = parts.next().unwrap_or("").trim();
+            if pid_str.is_empty() { continue; }
+            let pid: i32 = match pid_str.parse() { Ok(p) => p, Err(_) => continue };
+            // Skip our own process tree (pid <= 0 is kernel, skip ourselves).
+            if pid <= 1 { continue; }
+            // Match: the args must contain the bridge entry path.
+            // Be careful not to match the launcher itself or other node
+            // processes that happen to have "bridge" in their args.
+            let matches = if let Some(ref tail) = entry_tail {
+                // Check for "bridge/index.js" pattern — specific enough
+                // to avoid false positives.
+                args.contains("bridge/") && args.contains(tail)
+            } else {
+                args.contains(&*entry_str)
+            };
+            if !matches { continue; }
+            // Verify it's actually a node process running our bridge,
+            // not just any process that mentions "bridge" in its args.
+            // The args should start with a node-like binary.
+            let first_word = args.split_whitespace().next().unwrap_or("");
+            let is_node = first_word.contains("node") || first_word.ends_with("/node");
+            if !is_node { continue; }
+            eprintln!("[launcher] killing orphaned bridge process pid={pid}");
+            unsafe { libc::kill(pid, libc::SIGKILL); }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        // Use wmic to list node processes and their command lines.
+        let output = std::process::Command::new("wmic")
+            .args(["process", "where", "name='node.exe'", "get", "processid,commandline", "/format:csv"])
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW
+            .output();
+        let output = match output {
+            Ok(o) if o.status.success() => o,
+            Err(_) => {
+                // Fallback: tasklist + PowerShell
+                let ps = std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-Command",
+                        "Get-CimInstance Win32_Process -Filter \"name='node.exe'\" | Select-Object ProcessId,CommandLine | ConvertTo-Csv -NoTypeInformation"])
+                    .creation_flags(0x08000000)
+                    .output();
+                match ps {
+                    Ok(o) if o.status.success() => o,
+                    _ => return,
+                }
+            }
+            _ => return,
+        };
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            // CSV format: Node,CommandLine,ProcessId (wmic) or "CommandLine",ProcessId (PS)
+            let parts: Vec<&str> = line.split(',').map(|s| s.trim().trim_matches('"')).collect();
+            if parts.len() < 2 { continue; }
+            let (cmdline, pid_str) = if parts.len() >= 3 {
+                // wmic: Node,CommandLine,ProcessId
+                (parts[1], parts[2])
+            } else {
+                // PS CSV: "CommandLine",ProcessId
+                (parts[0], parts[1])
+            };
+            let pid: u32 = match pid_str.parse() { Ok(p) => p, Err(_) => continue };
+            if pid <= 4 { continue; } // skip system
+            let matches = if let Some(ref tail) = entry_tail {
+                cmdline.contains("bridge") && cmdline.contains(tail)
+            } else {
+                cmdline.contains(&*entry_str)
+            };
+            if !matches { continue; }
+            eprintln!("[launcher] killing orphaned bridge process pid={pid}");
+            let _ = std::process::Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .creation_flags(0x08000000)
+                .output();
+        }
+    }
+}
+
 #[tauri::command]
 fn open_web_ui(app: tauri::AppHandle, state: State<ProcState>) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
@@ -3017,6 +3127,16 @@ fn main() {
                 // common 'localhost' case). Pure best-effort — the
                 // bridge CLI reconnects on failure anyway.
                 std::thread::sleep(std::time::Duration::from_millis(600));
+
+                // Clean up orphaned bridge processes from a previous
+                // launcher run (crash / force-quit) before starting
+                // new ones. Without this, stale bridges squat on the
+                // server connection and the new instances get 4001
+                // ("device already connected").
+                if let Ok(entry) = resource_payload_path(&app_handle, "bridge") {
+                    kill_orphaned_bridges(&entry);
+                }
+
                 let profiles = load_bridge_config().profiles;
                 for p in profiles {
                     if !p.auto_start {
