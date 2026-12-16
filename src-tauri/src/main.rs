@@ -2830,6 +2830,108 @@ fn kill_orphaned_bridges(bridge_entry: &Path) {
     }
 }
 
+/// Return the PIDs of every running process whose executable is the same
+/// binary as the current one, excluding our own PID. Used at startup so a
+/// fresh build can stop older launcher instances before they both vie for
+/// :3110.
+#[cfg(target_os = "linux")]
+fn other_instance_pids() -> Vec<u32> {
+    let self_pid = std::process::id();
+    let Ok(entries) = std::fs::read_dir("/proc") else { return Vec::new() };
+    let mut pids = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Ok(pid) = name.parse::<u32>() else { continue };
+        if pid == self_pid { continue; }
+        // Read this process's executable; if it's the same binary as ours,
+        // it's another launcher instance.
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe"));
+        let Ok(exe) = exe else { continue };
+        if exe == std::fs::read_link("/proc/self/exe").unwrap_or_default() {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+/// macOS/BSD fallback for other_instance_pids: enumerate via `ps`.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn other_instance_pids() -> Vec<u32> {
+    let self_pid = std::process::id();
+    let Ok(out) = Command::new("ps").args(["-eo", "pid=,comm="]).output() else { return Vec::new() };
+    // macOS has no /proc; use the running executable's own path instead.
+    let Ok(self_exe) = std::env::current_exe() else { return Vec::new() };
+    let self_name = self_exe.file_name().map(|n| n.to_string_lossy().to_string());
+    let Some(self_name) = self_name else { return Vec::new() };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut pids = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.trim().splitn(2, char::is_whitespace);
+        let (Some(pid_s), Some(comm)) = (parts.next(), parts.next()) else { continue };
+        let Ok(pid) = pid_s.trim().parse::<u32>() else { continue };
+        if pid == self_pid { continue; }
+        if comm.trim().ends_with(&self_name) {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+/// Windows: list PIDs of processes running the same executable.
+#[cfg(windows)]
+fn other_instance_pids() -> Vec<u32> {
+    let self_pid = std::process::id();
+    // PowerShell CIM query is the most reliable way to get ExecutablePath
+    // + ProcessId together.
+    let script = "Get-CimInstance Win32_Process | Select-Object ProcessId,ExecutablePath | ConvertTo-Csv -NoTypeInformation";
+    let Ok(out) = Command::new("powershell")
+        .args(["-NoProfile", "-Command", script])
+        .output() else { return Vec::new() };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut pids = Vec::new();
+    let Ok(self_exe) = std::env::current_exe() else { return Vec::new() };
+    let self_str = self_exe.to_string_lossy().to_string();
+    for line in text.lines().skip(1) {
+        // CSV: "ProcessId","ExecutablePath"
+        let mut cols = line.split(',').map(|c| c.trim().trim_matches('"'));
+        let (Some(pid_s), Some(path)) = (cols.next(), cols.next()) else { continue };
+        let Ok(pid) = pid_s.parse::<u32>() else { continue };
+        if pid == self_pid { continue; }
+        if path == self_str {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+/// Stop every other running instance of this launcher. Called at startup so
+/// a fresh build replaces (rather than duplicates) an older one. Sends a
+/// graceful request first is not possible cross-process here, so we SIGTERM
+/// (unix) / TerminateProcess (win) directly; each instance's own RunEvent::Exit
+/// handler kills its server/bridge children before dying.
+fn stop_other_instances() {
+    let pids = other_instance_pids();
+    if pids.is_empty() { return; }
+    eprintln!("[launcher] stopping {} older instance(s): {pids:?}", pids.len());
+    #[cfg(unix)]
+    {
+        for pid in pids {
+            unsafe { libc::kill(pid as i32, libc::SIGTERM); }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        for pid in pids {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/PID", &pid.to_string()])
+                .creation_flags(0x08000000)
+                .output();
+        }
+    }
+}
+
 #[tauri::command]
 fn open_web_ui(app: tauri::AppHandle, state: State<ProcState>) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
@@ -2902,6 +3004,12 @@ fn assign_to_launcher_job(child: &Child) -> Result<(), String> {
 }
 
 fn main() {
+    // A fresh build should replace any older launcher instance rather than
+    // run beside it (two instances would both fight for :3110). Stop them
+    // first; each dying instance's RunEvent::Exit handler cleans up its own
+    // server/bridge children.
+    stop_other_instances();
+
     // Windows: create the kill-on-close Job Object before any sidecar
     // can spawn. Failure here is non-fatal — we fall back to taskkill
     // /T on shutdown, which is less reliable (misses children spawned
