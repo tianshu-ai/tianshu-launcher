@@ -697,14 +697,46 @@ fn web_dist_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     }
 }
 
+/// Graceful shutdown timeout: send SIGTERM (or taskkill without /F) and
+/// wait this long for the child to exit before escalating to SIGKILL.
+/// Gives the bridge time to send its unregister message to the server.
+const GRACEFUL_SHUTDOWN_MS: u64 = 3000;
+
 /// Kill a child process and its entire process tree.
-/// Windows: taskkill /T /F walks the tree.
-/// Unix: killpg sends SIGKILL to the whole process group (child was
-/// spawned with setsid so pid == pgid).
+/// Two-phase: first try graceful termination (SIGTERM / taskkill without
+/// /F) so the child can run cleanup handlers (e.g. bridge unregister),
+/// then escalate to SIGKILL / taskkill /F if it doesn't exit in time.
+/// Windows: taskkill /T walks the tree.
+/// Unix: killpg targets the whole process group (child was spawned with
+/// setsid so pid == pgid).
 fn kill_child_ref(child: &mut Child) {
     let pid = child.id();
     #[cfg(windows)]
     {
+        // Phase 1: graceful — taskkill without /F sends WM_CLOSE, letting
+        // the app run cleanup. If it has a console handler it gets CTRL_BREAK.
+        let mut kill_cmd = std::process::Command::new("taskkill");
+        kill_cmd.args(["/T", "/PID", &pid.to_string()]);
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            kill_cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let _ = kill_cmd.output();
+
+        // Wait up to GRACEFUL_SHUTDOWN_MS for the child to exit.
+        let start = std::time::Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return, // exited cleanly
+                Ok(None) if start.elapsed().as_millis() < GRACEFUL_SHUTDOWN_MS as u128 => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                _ => break, // error or timeout → escalate
+            }
+        }
+
+        // Phase 2: force kill.
         let mut kill_cmd = std::process::Command::new("taskkill");
         kill_cmd.args(["/T", "/F", "/PID", &pid.to_string()]);
         {
@@ -716,6 +748,25 @@ fn kill_child_ref(child: &mut Child) {
     }
     #[cfg(unix)]
     {
+        // Phase 1: SIGTERM — lets the child run signal handlers (bridge
+        // unregister, socket close, etc.).
+        unsafe {
+            libc::killpg(pid as i32, libc::SIGTERM);
+        }
+
+        // Wait up to GRACEFUL_SHUTDOWN_MS for the child to exit.
+        let start = std::time::Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return, // exited cleanly
+                Ok(None) if start.elapsed().as_millis() < GRACEFUL_SHUTDOWN_MS as u128 => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                _ => break, // error or timeout → escalate
+            }
+        }
+
+        // Phase 2: SIGKILL — nothing left to clean up at this point.
         unsafe {
             libc::killpg(pid as i32, libc::SIGKILL);
         }
@@ -2404,8 +2455,7 @@ fn restart_launcher(app: tauri::AppHandle, state: State<ProcState>) {
     {
         let mut bridges = state.bridges.lock().unwrap();
         for (_, mut child) in bridges.drain() {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_child_ref(&mut child);
         }
     }
     {
@@ -2617,8 +2667,7 @@ fn start_bridge_profile(
     {
         let mut bridges = state.bridges.lock().unwrap();
         if let Some(mut old) = bridges.remove(&id) {
-            let _ = old.kill();
-            let _ = old.wait();
+            kill_child_ref(&mut old);
         }
         bridges.insert(id, child);
     }
@@ -2636,8 +2685,7 @@ fn stop_bridge_profile(
     {
         let mut bridges = state.bridges.lock().unwrap();
         if let Some(mut child) = bridges.remove(&id) {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_child_ref(&mut child);
         }
     }
     let _ = app.emit("status-changed", ());
