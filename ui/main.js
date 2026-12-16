@@ -251,7 +251,12 @@
     toggleBtn.addEventListener("click", async () => {
       toggleBtn.disabled = true;
       try {
-        await invoke(running ? "stop_bridge_profile" : "start_bridge_profile", { id: p.id });
+        // Read the live running state at click time. Capturing `running`
+        // in the closure froze it at card-creation; because reconcile keeps
+        // the existing card across refreshes, the button would keep calling
+        // the same action after the first click (Start→Start, never Stop).
+        const isRunning = !!statusMap.get(p.id);
+        await invoke(isRunning ? "stop_bridge_profile" : "start_bridge_profile", { id: p.id });
         await refreshBridge();
       } catch (err) {
         toast("Bridge: " + err, "error");
