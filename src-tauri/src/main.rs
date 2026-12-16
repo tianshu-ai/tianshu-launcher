@@ -2753,20 +2753,22 @@ fn kill_orphaned_bridges(bridge_entry: &Path) {
 
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
         // Use wmic to list node processes and their command lines.
-        let output = std::process::Command::new("wmic")
-            .args(["process", "where", "name='node.exe'", "get", "processid,commandline", "/format:csv"])
-            .creation_flags(0x08000000) // CREATE_NO_WINDOW
-            .output();
+        let mut wmic_cmd = std::process::Command::new("wmic");
+        wmic_cmd.args(["process", "where", "name='node.exe'", "get", "processid,commandline", "/format:csv"]);
+        wmic_cmd.creation_flags(CREATE_NO_WINDOW);
+        let output = wmic_cmd.output();
         let output = match output {
             Ok(o) if o.status.success() => o,
             Err(_) => {
                 // Fallback: tasklist + PowerShell
-                let ps = std::process::Command::new("powershell")
-                    .args(["-NoProfile", "-Command",
-                        "Get-CimInstance Win32_Process -Filter \"name='node.exe'\" | Select-Object ProcessId,CommandLine | ConvertTo-Csv -NoTypeInformation"])
-                    .creation_flags(0x08000000)
-                    .output();
+                let mut ps_cmd = std::process::Command::new("powershell");
+                ps_cmd.args(["-NoProfile", "-Command",
+                    "Get-CimInstance Win32_Process -Filter \"name='node.exe'\" | Select-Object ProcessId,CommandLine | ConvertTo-Csv -NoTypeInformation"]);
+                ps_cmd.creation_flags(CREATE_NO_WINDOW);
+                let ps = ps_cmd.output();
                 match ps {
                     Ok(o) if o.status.success() => o,
                     _ => return,
@@ -2795,10 +2797,10 @@ fn kill_orphaned_bridges(bridge_entry: &Path) {
             };
             if !matches { continue; }
             eprintln!("[launcher] killing orphaned bridge process pid={pid}");
-            let _ = std::process::Command::new("taskkill")
-                .args(["/T", "/F", "/PID", &pid.to_string()])
-                .creation_flags(0x08000000)
-                .output();
+            let mut tk = std::process::Command::new("taskkill");
+            tk.args(["/T", "/F", "/PID", &pid.to_string()]);
+            tk.creation_flags(CREATE_NO_WINDOW);
+            let _ = tk.output();
         }
     }
 }
