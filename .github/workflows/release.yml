@@ -31,15 +31,14 @@ on:
 permissions:
   contents: write
 
-# Only one packaging run at a time. Rapid pushes to main (or a tag push
-# landing while a main build is running) would otherwise stack multiple
-# full three-platform builds in parallel, burning runner minutes and
-# racing to overwrite the same continuous release. Queue new runs instead
-# of cancelling, so the newest finished build always wins but we never
-# run two packagers concurrently.
+# Only the newest build matters. Rapid pushes to main would otherwise
+# stack multiple full three-platform builds in parallel, wasting runner
+# minutes and racing to overwrite the same continuous release. With
+# cancel-in-progress: true, a new push cancels any in-flight run for the
+# same group, so only the latest commit is ever packaged.
 concurrency:
   group: release-build
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 # Determine the effective tag: explicit tag push / workflow_dispatch input / 'continuous' for main push.
 # The 'continuous' release is a rolling pre-release that always points to the latest main build.
