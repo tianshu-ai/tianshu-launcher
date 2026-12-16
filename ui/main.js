@@ -399,16 +399,24 @@
 
       profiles = newProfiles;
 
+      // Check whether every profile already has a card in the DOM.
+      // This catches the case where profiles.push() happened locally
+      // (e.g. addBtn) but the card was never rendered because a
+      // previous refreshBridge() took the isEditing early-return path.
+      const domHasAll = newProfiles.every((p) =>
+        listEl.querySelector(`.profile-card[data-id="${p.id}"]`),
+      );
+
       // When user is editing or an input in the list has focus,
       // update status in-place so we never steal focus or wipe active form elements.
-      // Exception: if the profile list actually changed (e.g. user just added
-      // a new profile), we must re-render so the new card appears.
-      if (isEditing && !idsChanged) {
+      // Exception: if the DOM is missing cards for profiles that exist,
+      // we must re-render so they appear.
+      if (isEditing && domHasAll) {
         updateBridgeStatus();
         return;
       }
 
-      if (idsChanged || listEl.children.length === 0) {
+      if (!domHasAll || listEl.children.length === 0) {
         renderBridge();
       } else {
         updateBridgeStatus();
