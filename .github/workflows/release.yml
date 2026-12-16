@@ -31,6 +31,16 @@ on:
 permissions:
   contents: write
 
+# Only one packaging run at a time. Rapid pushes to main (or a tag push
+# landing while a main build is running) would otherwise stack multiple
+# full three-platform builds in parallel, burning runner minutes and
+# racing to overwrite the same continuous release. Queue new runs instead
+# of cancelling, so the newest finished build always wins but we never
+# run two packagers concurrently.
+concurrency:
+  group: release-build
+  cancel-in-progress: false
+
 # Determine the effective tag: explicit tag push / workflow_dispatch input / 'continuous' for main push.
 # The 'continuous' release is a rolling pre-release that always points to the latest main build.
 
