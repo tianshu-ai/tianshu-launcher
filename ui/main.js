@@ -186,10 +186,13 @@
     }
 
     // Reconcile in place instead of wiping the list. Cards for profiles
-    // that still exist are kept (so an in-progress edit never loses its
-    // inputs/focus); only genuinely new profiles get a fresh card, and
-    // removed profiles' cards are deleted. Order is enforced by re-
-    // appending in profile order (appendChild of an existing node moves it).
+    // that still exist are kept ONLY while their rendered state matches
+    // what we'd draw now (same edit-open/closed flag, same underlying
+    // profile data). If either changed — e.g. you just saved an edit, or
+    // the profile was changed elsewhere — the kept DOM would be stale, so
+    // we rebuild that one card. This is what makes Save reflect immediately
+    // without disrupting a card you're actively typing in (its data hasn
+    // changed, so it's kept).
     const desiredIds = profiles.map((p) => p.id);
     const existing = new Map();
     listEl.querySelectorAll(".profile-card").forEach((card) => {
@@ -198,7 +201,7 @@
     });
 
     // Remove cards whose profile no longer exists, plus any stray
-    // non-card children (e.g. a stale empty-state div).
+    // non-card children (e.e. a stale empty-state div).
     existing.forEach((card, id) => {
       if (!desiredIds.includes(id)) card.remove();
     });
@@ -206,18 +209,28 @@
       if (!child.classList.contains("profile-card")) child.remove();
     });
 
-    // Add missing cards, then enforce order.
+    const sigOf = (p) =>
+      `${openEdits.has(p.id) ? 1 : 0}|${JSON.stringify(p)}`;
+
+    // Add missing cards AND rebuild any kept card whose signature changed.
     profiles.forEach((p) => {
-      if (!existing.has(p.id)) {
+      const card = existing.get(p.id);
+      if (!card) {
         listEl.appendChild(renderProfileCard(p));
+        return;
+      }
+      if (card.dataset.sig !== sigOf(p)) {
+        const fresh = renderProfileCard(p);
+        card.replaceWith(fresh);
       }
     });
+    // Enforce order (appendChild of an existing node moves it).
     profiles.forEach((p) => {
       const card = listEl.querySelector(`.profile-card[data-id="${p.id}"]`);
       if (card) listEl.appendChild(card);
     });
-    // Cards that already existed were not re-rendered, so sync their
-    // running-state chrome (dot + Stop/Start) here.
+    // Running-state chrome (dot + Stop/Start) is synced separately so a
+    // start/stop doesn't force a full card rebuild.
     updateBridgeStatus();
   }
 
@@ -229,6 +242,10 @@
     const card = document.createElement("div");
     card.className = "card profile-card" + (running ? " running" : "");
     card.dataset.id = p.id;
+    // Signature of the state this card was rendered from. renderBridge()
+    // compares it against the current state to decide whether a kept card
+    // has gone stale (e.g. after Save) and needs rebuilding.
+    card.dataset.sig = `${editing ? 1 : 0}|${JSON.stringify(p)}`;
 
     const head = document.createElement("div");
     head.className = "profile-head";
