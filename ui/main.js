@@ -130,6 +130,13 @@
 
   let profiles = [];
   let statusMap = new Map();
+  // Serializes refreshBridge so concurrent calls (e.g. the 5s interval
+  // firing while a delete/save is in flight) can't interleave and leave
+  // the DOM built from a stale config snapshot. Each call tags itself with
+  // a generation number; only the latest generation is allowed to render.
+  let refreshGen = 0;
+  let refreshing = false;
+  let refreshPending = false;
 
   function updateBadge() {
     const running = Array.from(statusMap.values()).filter(Boolean).length;
@@ -137,6 +144,10 @@
     badgeEl.style.display = profiles.length === 0 ? "none" : "";
   }
 
+  // Lightweight sync of running-state chrome (dot + Stop/Start button)
+  // for cards that already exist. Called after the reconcile path so a
+  // start/stop reflects immediately without rebuilding the card (which
+  // would drop an in-progress edit's inputs/focus).
   function updateBridgeStatus() {
     updateBadge();
     profiles.forEach((p) => {
@@ -156,15 +167,58 @@
     });
   }
 
-  function renderBridge() {
+  function renderBridge(force = false) {
     updateBadge();
     if (profiles.length === 0) {
       listEl.innerHTML =
         '<div class="empty">No bridge profiles yet.<br>Add one to connect this device to a Tianshu server.</div>';
       return;
     }
-    listEl.innerHTML = "";
-    profiles.forEach((p) => listEl.appendChild(renderProfileCard(p)));
+
+    // force=true (e.g. Edit/Close toggled) rebuilds every card from
+    // scratch so edit forms appear/disappear. Otherwise reconcile in
+    // place: keep existing cards (so an in-progress edit keeps its
+    // inputs/focus), add new ones, remove deleted ones.
+    if (force) {
+      listEl.innerHTML = "";
+      profiles.forEach((p) => listEl.appendChild(renderProfileCard(p)));
+      return;
+    }
+
+    // Reconcile in place instead of wiping the list. Cards for profiles
+    // that still exist are kept (so an in-progress edit never loses its
+    // inputs/focus); only genuinely new profiles get a fresh card, and
+    // removed profiles' cards are deleted. Order is enforced by re-
+    // appending in profile order (appendChild of an existing node moves it).
+    const desiredIds = profiles.map((p) => p.id);
+    const existing = new Map();
+    listEl.querySelectorAll(".profile-card").forEach((card) => {
+      const id = card.dataset.id;
+      if (id) existing.set(id, card);
+    });
+
+    // Remove cards whose profile no longer exists, plus any stray
+    // non-card children (e.g. a stale empty-state div).
+    existing.forEach((card, id) => {
+      if (!desiredIds.includes(id)) card.remove();
+    });
+    Array.from(listEl.children).forEach((child) => {
+      if (!child.classList.contains("profile-card")) child.remove();
+    });
+
+    // Add missing cards, then enforce order.
+    profiles.forEach((p) => {
+      if (!existing.has(p.id)) {
+        listEl.appendChild(renderProfileCard(p));
+      }
+    });
+    profiles.forEach((p) => {
+      const card = listEl.querySelector(`.profile-card[data-id="${p.id}"]`);
+      if (card) listEl.appendChild(card);
+    });
+    // Cards that already existed were not re-rendered, so sync their
+    // running-state chrome (dot + Stop/Start) here.
+    updateBridgeStatus();
   }
 
   function renderProfileCard(p) {
@@ -224,7 +278,7 @@
         openEdits.add(p.id);
         editDrafts.set(p.id, { ...p });
       }
-      renderBridge();
+      renderBridge(true);
     });
     btnGroup.appendChild(editBtn);
 
@@ -382,47 +436,43 @@
     return form;
   }
 
+  // True when the set/order of profile ids changed since last render.
+  // Catches add, delete, rename (id stable but order can shift), and
+  // external config edits. This is the single source of truth for
   async function refreshBridge() {
+    // Coalesce concurrent callers. If a refresh is already running, mark
+    // that one more is needed and return; the running call will loop and
+    // pick up the latest state. This prevents two overlapping refreshes
+    // from rendering out-of-order DOM snapshots.
+    if (refreshing) {
+      refreshPending = true;
+      return;
+    }
+    refreshing = true;
     try {
-      const cfg = await invoke("load_bridge_profiles");
-      const newProfiles = cfg.profiles || [];
-      const status = await invoke("bridge_status");
-      statusMap = new Map(status.map((s) => [s.id, s.running]));
-
-      const isEditing =
-        openEdits.size > 0 ||
-        (document.activeElement && listEl.contains(document.activeElement));
-
-      const idsChanged =
-        newProfiles.length !== profiles.length ||
-        newProfiles.some((p, i) => profiles[i]?.id !== p.id);
-
-      profiles = newProfiles;
-
-      // Check whether every profile already has a card in the DOM.
-      // This catches the case where profiles.push() happened locally
-      // (e.g. addBtn) but the card was never rendered because a
-      // previous refreshBridge() took the isEditing early-return path.
-      const domHasAll = newProfiles.every((p) =>
-        listEl.querySelector(`.profile-card[data-id="${p.id}"]`),
-      );
-
-      // When user is editing or an input in the list has focus,
-      // update status in-place so we never steal focus or wipe active form elements.
-      // Exception: if the DOM is missing cards for profiles that exist,
-      // we must re-render so they appear.
-      if (isEditing && domHasAll) {
-        updateBridgeStatus();
-        return;
-      }
-
-      if (!domHasAll || listEl.children.length === 0) {
+      do {
+        refreshPending = false;
+        const myGen = ++refreshGen;
+        const cfg = await invoke("load_bridge_profiles");
+        const newProfiles = cfg.profiles || [];
+        const status = await invoke("bridge_status");
+        // If a newer refresh was requested while we were awaiting, bail
+        // and let the newer one render the freshest snapshot.
+        if (myGen !== refreshGen) continue;
+        statusMap = new Map(status.map((s) => [s.id, s.running]));
+        profiles = newProfiles;
+        // renderBridge() reconciles in place: it keeps existing cards
+        // (so an in-progress edit keeps its inputs/focus), adds cards for
+        // new profiles, and removes cards for deleted ones. It's idempotent
+        // and cheap, so we always call it rather than guessing whether the
+        // structure changed — guessing wrongly is what caused profiles to
+        // not appear after add/delete.
         renderBridge();
-      } else {
-        updateBridgeStatus();
-      }
+      } while (refreshPending);
     } catch (err) {
       console.error("refreshBridge failed:", err);
+    } finally {
+      refreshing = false;
     }
   }
 
