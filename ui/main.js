@@ -401,7 +401,9 @@
 
       // When user is editing or an input in the list has focus,
       // update status in-place so we never steal focus or wipe active form elements.
-      if (isEditing) {
+      // Exception: if the profile list actually changed (e.g. user just added
+      // a new profile), we must re-render so the new card appears.
+      if (isEditing && !idsChanged) {
         updateBridgeStatus();
         return;
       }
