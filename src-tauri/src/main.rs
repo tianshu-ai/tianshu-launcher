@@ -2612,6 +2612,31 @@ fn save_bridge_profiles(cfg: BridgeConfig) -> Result<(), String> {
     save_bridge_config(&cfg)
 }
 
+/// Atomically create-or-replace a single profile. The frontend never
+/// round-trips the whole list to add/edit one entry, so a stale UI
+/// snapshot can't clobber unrelated profiles.
+#[tauri::command]
+fn upsert_bridge_profile(profile: BridgeProfile) -> Result<(), String> {
+    let mut cfg = load_bridge_config();
+    match cfg.profiles.iter_mut().find(|p| p.id == profile.id) {
+        Some(existing) => *existing = profile,
+        None => cfg.profiles.push(profile),
+    }
+    save_bridge_config(&cfg)
+}
+
+/// Atomically remove a single profile by id.
+#[tauri::command]
+fn delete_bridge_profile(id: String) -> Result<(), String> {
+    let mut cfg = load_bridge_config();
+    let before = cfg.profiles.len();
+    cfg.profiles.retain(|p| p.id != id);
+    if cfg.profiles.len() == before {
+        return Err(format!("profile not found: {id}"));
+    }
+    save_bridge_config(&cfg)
+}
+
 #[tauri::command]
 fn bridge_status(state: State<ProcState>) -> Vec<ProfileStatus> {
     let cfg = load_bridge_config();
@@ -3157,6 +3182,8 @@ fn main() {
             open_web_ui,
             load_bridge_profiles,
             save_bridge_profiles,
+            upsert_bridge_profile,
+            delete_bridge_profile,
             bridge_status,
             start_bridge_profile,
             stop_bridge_profile,

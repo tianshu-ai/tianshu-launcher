@@ -389,8 +389,7 @@
         if (statusMap.get(original.id)) {
           await invoke("stop_bridge_profile", { id: original.id });
         }
-        profiles = profiles.filter((x) => x.id !== original.id);
-        await invoke("save_bridge_profiles", { cfg: { profiles } });
+        await invoke("delete_bridge_profile", { id: original.id });
         openEdits.delete(original.id);
         editDrafts.delete(original.id);
         await refreshBridge();
@@ -419,9 +418,7 @@
           toast("Server must start with ws:// or wss://", "error");
           return;
         }
-        const idx = profiles.findIndex((x) => x.id === original.id);
-        if (idx >= 0) profiles[idx] = { ...original, ...draft };
-        await invoke("save_bridge_profiles", { cfg: { profiles } });
+        await invoke("upsert_bridge_profile", { profile: { ...original, ...draft } });
         openEdits.delete(original.id);
         editDrafts.delete(original.id);
         await refreshBridge();
@@ -564,9 +561,8 @@
       headless: parsed.headless || false,
       shell: parsed.shell || false,
     };
-    profiles.push(fresh);
     try {
-      await invoke("save_bridge_profiles", { cfg: { profiles } });
+      await invoke("upsert_bridge_profile", { profile: fresh });
       await refreshBridge();
       toast("Added " + name + " from clipboard");
     } catch (err) {
@@ -588,9 +584,8 @@
       headless: false,
       shell: false,
     };
-    profiles.push(fresh);
     try {
-      await invoke("save_bridge_profiles", { cfg: { profiles } });
+      await invoke("upsert_bridge_profile", { profile: fresh });
       openEdits.add(id);
       editDrafts.set(id, { ...fresh });
       await refreshBridge();
